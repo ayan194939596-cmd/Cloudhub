@@ -1,0 +1,106 @@
+name: Build APK from ZIP
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find and extract the zip
+        id: find
+        shell: bash
+        run: |
+          DIR=""
+          n=0
+          while IFS= read -r z; do
+            n=$((n+1))
+            mkdir -p "_project/$n"
+            unzip -q -o "$z" -d "_project/$n" < /dev/null || true
+            s=$(find "_project/$n" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/__MACOSX/*' -print -quit)
+            if [ -n "$s" ]; then
+              DIR=$(dirname "$s")
+              echo "Using zip: $z"
+              break
+            fi
+          done < <(find . -type f -iname '*.zip' -not -path './.git/*' -not -path './_project/*' | sort)
+
+          # No zip with a project? Fall back to an already-extracted project in the repo
+          if [ -z "$DIR" ]; then
+            s=$(find . -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path './.git/*' -not -path './_project/*' -print -quit)
+            if [ -n "$s" ]; then
+              DIR=$(dirname "$s")
+              echo "No zip used. Building project folder: $DIR"
+            fi
+          fi
+
+          if [ -z "$DIR" ]; then
+            echo "::notice::No Android project zip found yet. Upload the zip and this will run again."
+            echo "dir=" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=$(cd "$DIR" && pwd)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Java
+        if: steps.find.outputs.dir != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: steps.find.outputs.dir != ''
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        if: steps.find.outputs.dir != ''
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        if: steps.find.outputs.dir != ''
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Collect APK
+        if: steps.find.outputs.dir != ''
+        env:
+          PROJECT_DIR: ${{ steps.find.outputs.dir }}
+        run: |
+          mkdir -p apk-out
+          find "$PROJECT_DIR" -path '*build/outputs/apk/*' -name '*.apk' -exec cp {} apk-out/ \;
+          ls -l apk-out
+
+      - name: Upload APK (Actions > Artifacts)
+        if: steps.find.outputs.dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudHub-APK
+          path: apk-out/*.apk
+          if-no-files-found: error
+
+      - name: Publish APK (repo Releases)
+        if: steps.find.outputs.dir != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" apk-out/*.apk \
+            --target "${{ github.sha }}" \
+            --title "APK build ${{ github.run_number }}" \
+            --notes "Built automatically from the uploaded zip."
